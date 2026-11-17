@@ -443,6 +443,109 @@ Match exact provider/model-id strings; leave other RPC responses unchanged."
     (advice-add 'pilish--rpc-sync :filter-return
                 #'my/pilish-filter-model-response))
 #+end_src
+**** Bounded viewport row counting
+Backport =dnouri/pilish#360= for =pilish= builds older than 2026-10-28 so
+viewport capture/restoration after thinking or tool rewrites stops after
+=body-height= display rows instead of calling =count-screen-lines= across the
+entire transcript buffer.  No-op once =pilish= defines
+=pilish--count-screen-lines-up-to=.
+#+begin_src emacs-lisp
+  (with-eval-after-load 'pilish-render
+    (unless (fboundp 'pilish--count-screen-lines-up-to)
+      (defun my/pilish-count-screen-lines-up-to
+          (beg end limit window &optional count-final-newline)
+        "Count display rows between BEG and END, saturating at nonnegative LIMIT."
+        (if (<= limit 0)
+            0
+          (setq beg (or beg (point-min))
+                end (or end (point-max)))
+          (if (= beg end)
+              0
+            (let* ((start (min beg end))
+                   (finish (max beg end))
+                   (end-invisible-p
+                    (and (or truncate-lines
+                             (truncated-partial-width-window-p window))
+                         (save-excursion
+                           (goto-char finish)
+                           (> (- (current-column) (window-hscroll window))
+                              (window-body-width window))))))
+              (save-excursion
+                (save-restriction
+                  (widen)
+                  (narrow-to-region start
+                                    (if (and (not count-final-newline)
+                                             (= ?\n (char-before finish)))
+                                        (1- finish)
+                                      finish))
+                  (goto-char start)
+                  (let ((count (vertical-motion (min limit (buffer-size)) window)))
+                    (min limit (if end-invisible-p count (1+ count))))))))))
+
+      (defun pilish--capture-window-rewrite-state (window point-max)
+        "Return saved WINDOW state before a buffer rewrite."
+        (let* ((point (window-point window))
+               (body-height (max 1 (window-body-height window)))
+               (row (my/pilish-count-screen-lines-up-to
+                     (window-start window) point body-height window)))
+          (list :window window
+                :tail-p (pilish--rewrite-tail-window-p
+                         point
+                         (window-end window t)
+                         point-max
+                         row
+                         body-height)
+                :start (window-start window)
+                :point point
+                :thinking-block (pilish--thinking-block-at-pos point)
+                :live-thinking-start (pilish--live-thinking-start-at-pos point)
+                :row row)))
+
+      (defun pilish--window-start-fills-window-p
+          (start point-max body-height window)
+        "Return non-nil when START still fills WINDOW after a rewrite."
+        (let ((limit (max 0 (1- body-height))))
+          (>= (my/pilish-count-screen-lines-up-to start point-max limit window)
+              limit)))
+
+      (defun pilish--restore-window-rewrite-state
+          (window-state &optional map-position)
+        "Restore WINDOW-STATE after a large buffer rewrite."
+        (let ((win (plist-get window-state :window)))
+          (when (and (window-live-p win)
+                     (eq (window-buffer win) (current-buffer)))
+            (with-selected-window win
+              (let* ((point-max (point-max))
+                     (point (pilish--resolve-window-rewrite-point
+                             window-state map-position)))
+                (if (plist-get window-state :tail-p)
+                    (progn
+                      (goto-char point-max)
+                      (recenter -1))
+                  (goto-char point)
+                  (let* ((body-height (max 1 (window-body-height win)))
+                         (saved-start
+                          (pilish--map-window-rewrite-pos
+                           (plist-get window-state :start)
+                           map-position
+                           point)))
+                    (if (pilish--window-start-fills-window-p
+                         saved-start point-max body-height win)
+                        (progn
+                          (set-window-start win saved-start t)
+                          (set-window-point win (max point saved-start)))
+                      (let* ((above-lines (my/pilish-count-screen-lines-up-to
+                                           (point-min) point
+                                           (max 0 (1- body-height)) win))
+                             (tail-lines (max 1 (my/pilish-count-screen-lines-up-to
+                                                point point-max body-height win)))
+                             (row (pilish--clamp-rewrite-point-row
+                                   (plist-get window-state :row)
+                                   above-lines
+                                   tail-lines
+                                   body-height)))
+                        (recenter row))))))))))))
+#+end_src
 ** Magit
 *** Undo last commit
 #+begin_src emacs-lisp
