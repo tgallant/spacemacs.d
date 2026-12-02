@@ -179,7 +179,7 @@ Save all ~.undo-tree~ files in ~~/.emacs.d/undo~.
             (switch-project)
             (start-pi)))
 
-      (spacemacs/set-leader-keys "on" 'my/new-worktree-session)
+      (spacemacs/set-leader-keys "oN" 'my/new-worktree-session)
     #+end_src
 *** agent tasks
 Spawn pilish sessions into their own worktree and layout, from Emacs or from
@@ -220,6 +220,10 @@ pi's =spawn_task= tool.  Source: =agent-tasks/= in this directory; run its
       (setq explicit-shell-file-name "/bin/zsh")
       (setq shell-file-name "/bin/zsh")
       (setq shell-command-switch "-ic")
+    #+end_src
+*** calendar
+    #+begin_src emacs-lisp
+      (setq calendar-week-start-day 1)
     #+end_src
 ** Org
 *** Basic
