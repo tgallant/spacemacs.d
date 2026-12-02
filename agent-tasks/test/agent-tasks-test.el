@@ -271,7 +271,7 @@
      (let ((agent-tasks--tasks (make-hash-table :test #'equal))
            (agent-tasks-file (expand-file-name "tasks.eld" ,var))
            (agent-tasks-max-depth 3)
-           (agent-tasks-max-live 8)
+           (agent-tasks-max-live 64)
            (agent-tasks-test--sent nil)
            (agent-tasks-test--session-files nil)
            (layouts-before (persp-names-current-frame-fast-ordered))
@@ -646,7 +646,7 @@ PLIST overrides task slots; pass :chat-buffer nil for no session."
 ;;;; Dashboard
 
 (ert-deftest agent-tasks-dashboard-keys-work-under-evil ()
-  "Evil's motion state must not shadow the dashboard's keys."
+  "Evil's motion and normal states must not shadow the dashboard's keys."
   (skip-unless (require 'evil nil t))
   (let ((was-on (bound-and-true-p evil-mode)))
     (unwind-protect
@@ -656,27 +656,33 @@ PLIST overrides task slots; pass :chat-buffer nil for no session."
             (agent-tasks-list-mode)
             (evil-normalize-keymaps)
             (should (eq evil-state 'motion))
-            (dolist (binding '(("RET" . agent-tasks-visit)
-                               ("R" . agent-tasks-resume-all)
-                               ("m" . agent-tasks-magit)
-                               ("+" . agent-tasks-new)
-                               ("^" . agent-tasks-goto-parent)
-                               ("d" . agent-tasks-close)
-                               ("gr" . revert-buffer)
-                               ("q" . quit-window)
-                               ;; Navigation stays Vim-like.
-                               ("j" . evil-next-line)
-                               ("k" . evil-previous-line)
-                               ("gg" . evil-goto-first-line)))
-              (should (equal (cons (car binding) (key-binding (kbd (car binding))))
-                             binding)))))
+            (dolist (state '(motion normal))
+              (if (eq state 'normal) (evil-normal-state) (evil-motion-state))
+              (dolist (binding '(("RET" . agent-tasks-visit)
+                                 ("t" . agent-tasks-track)
+                                 ("R" . agent-tasks-resume-all)
+                                 ("m" . agent-tasks-magit)
+                                 ("+" . agent-tasks-new)
+                                 ("^" . agent-tasks-goto-parent)
+                                 ("d" . agent-tasks-close)
+                                 ("D" . agent-tasks-close)
+                                 ("gr" . revert-buffer)
+                                 ("q" . quit-window)
+                                 ;; Navigation stays Vim-like.
+                                 ("j" . evil-next-line)
+                                 ("k" . evil-previous-line)
+                                 ("gg" . evil-goto-first-line)))
+                (should (equal (cons (car binding) (key-binding (kbd (car binding))))
+                               binding))))))
       (unless was-on (evil-mode -1)))))
 
 (ert-deftest agent-tasks-dashboard-close-key-without-evil ()
   (with-temp-buffer
     (agent-tasks-list-mode)
+    (should (eq (lookup-key agent-tasks-list-mode-map "t") #'agent-tasks-track))
     (should (eq (lookup-key agent-tasks-list-mode-map "k") #'agent-tasks-close))
-    (should (eq (lookup-key agent-tasks-list-mode-map "d") #'agent-tasks-close))))
+    (should (eq (lookup-key agent-tasks-list-mode-map "d") #'agent-tasks-close))
+    (should (eq (lookup-key agent-tasks-list-mode-map "D") #'agent-tasks-close))))
 
 (ert-deftest agent-tasks-age ()
   (let ((now (encode-time (parse-time-string "2026-10-14T12:00:00"))))
@@ -708,34 +714,70 @@ PLIST overrides task slots; pass :chat-buffer nil for no session."
       (let* ((in-worktree (agent-tasks--pilish-start side-wt))
              (outside-git (agent-tasks--pilish-start plain-dir))
              (entries (agent-tasks--entries)))
-        ;; A task's branch is its name, so only its base is shown.
         (should (equal (agent-tasks-test--row entries "feat")
-                       '("feat" "working" "proj" "from main" "default" "<1m" "Default")))
+                       '("feat" "working" "proj" "<1m")))
         (should (equal (nth 1 (agent-tasks-test--row entries "old"))
                        "dormant (interrupted)"))
-        ;; Untracked sessions: no age or parent; repo comes from git.
+        ;; Untracked sessions: no age; repo comes from git.
         (should (equal (agent-tasks-test--row entries untracked)
-                       (list (abbreviate-file-name repo) "idle" "proj" "main" "" "" "")))
+                       (list (abbreviate-file-name repo) "idle" "proj" "")))
         (should (equal (agent-tasks-test--row entries in-worktree)
-                       (list (abbreviate-file-name side-wt) "idle" "proj" "side" "" "" "")))
+                       (list (abbreviate-file-name side-wt) "idle" "proj" "")))
         (should (equal (agent-tasks-test--row entries outside-git)
-                       (list (abbreviate-file-name plain-dir) "idle" "" "" "" "" "")))
+                       (list (abbreviate-file-name plain-dir) "idle" "" "")))
         (should (= (length entries) 5))))))
 
+(ert-deftest agent-tasks-entries-sort-done-then-working-then-newest-status-change ()
+  (agent-tasks-test--with-status-env tmp
+    (let* ((repo (agent-tasks-test--make-repo tmp "proj"))
+           (oldest (agent-tasks-test--register "oldest" (expand-file-name "proj-oldest/" tmp)
+                                               :repo repo :last-status 'idle
+                                               :created "2026-10-01T10:00:00"
+                                               :status-changed "2026-10-01T10:00:00"))
+           (middle (agent-tasks-test--register "middle" (expand-file-name "proj-middle/" tmp)
+                                               :repo repo :last-status 'idle
+                                               :created "2026-10-05T10:00:00"
+                                               :status-changed "2026-10-05T10:00:00"))
+           (newest (agent-tasks-test--register "newest" (expand-file-name "proj-newest/" tmp)
+                                               :repo repo :last-status 'idle
+                                               :created "2026-10-08T10:00:00"
+                                               :status-changed "2026-10-08T10:00:00")))
+      (dolist (task (list oldest middle newest))
+        (make-directory (agent-tasks-task-worktree task))
+        (agent-tasks-test--set-status task 'idle))
+      (should (equal (mapcar #'car (agent-tasks--entries))
+                     '("newest" "middle" "oldest")))
+      ;; Working sorts above idle; done sorts above working.
+      (agent-tasks-test--set-status middle 'streaming)
+      (setf (agent-tasks-task-done oldest) t)
+      (should (equal (mapcar #'car (agent-tasks--entries))
+                     '("oldest" "middle" "newest")))
+      ;; Polling a status change updates status-changed and Age uses status-changed.
+      (setf (agent-tasks-task-done oldest) nil)
+      (agent-tasks--poll)
+      (should (equal (nth 3 (agent-tasks-test--row (agent-tasks--entries) "middle"))
+                     "<1m"))
+      (agent-tasks-test--set-status middle 'idle)
+      (let ((agent-tasks--current-layout-override "middle"))
+        (cl-letf (((symbol-function 'agent-tasks--current-layout)
+                   (lambda () agent-tasks--current-layout-override)))
+          (agent-tasks--poll)))
+      ;; middle is now idle, but its status-changed is today (<1m), so it sorts above newest (Oct 8).
+      (should (equal (mapcar #'car (agent-tasks--entries))
+                     '("middle" "newest" "oldest"))))))
+
 (ert-deftest agent-tasks-column-widths-fit-content ()
-  (let ((entries (list (list "a" (vector "task-model-selection" "working" ".spacemacs.d"
-                                         "from master" "default" "6m" ""))
-                       (list "b" (vector "~/src/cmt/" "dormant (interrupted)" "cmt"
-                                         "fix/search-relevance" "" "" "Default")))))
+  (let ((entries (list (list "a" (vector "task-model-selection" "working" ".spacemacs.d" "6m"))
+                       (list "b" (vector "~/src/cmt/" "dormant (interrupted)" "cmt" "")))))
     ;; Each column is as wide as its widest cell or header.
     (should (equal (agent-tasks--column-widths entries 200)
-                   '(20 21 12 20 7 3 7)))
+                   '(20 21 12 3)))
     ;; Too narrow: the Task column gives way first, never below its header.
-    ;; A row is 1 padding + columns + 6 separators, and 1 column stays free.
-    (should (equal (agent-tasks--column-widths entries 90)
-                   '(12 21 12 20 7 3 7)))
+    ;; A row is 1 padding + columns + 3 separators, and 1 column stays free.
+    (should (equal (agent-tasks--column-widths entries 55)
+                   '(14 21 12 3)))
     (should (equal (agent-tasks--column-widths entries 10)
-                   '(4 21 12 20 7 3 7)))))
+                   '(4 21 12 3)))))
 
 (ert-deftest agent-tasks-dashboard-shows-every-cell-in-full ()
   (agent-tasks-test--with-status-env tmp
@@ -747,7 +789,7 @@ PLIST overrides task slots; pass :chat-buffer nil for no session."
       (with-temp-buffer
         (agent-tasks-list-mode)
         (agent-tasks--print)
-        (should (string-match-p "task-model-selection +idle +proj +from master +default +<1m"
+        (should (string-match-p "task-model-selection +idle +proj +<1m"
                                 (buffer-string)))
         (should-not (string-match-p "\\.\\.\\.\\|\u2026" (buffer-string)))))))
 
@@ -796,6 +838,76 @@ PLIST overrides task slots; pass :chat-buffer nil for no session."
       (should (file-directory-p (agent-tasks-task-worktree task)))
       (should (agent-tasks--branch-p repo "feat"))
       (should-not (gethash "feat" agent-tasks--tasks)))))
+
+(ert-deftest agent-tasks-suggest-name ()
+  (agent-tasks-test--with-status-env tmp
+    (let* ((repo (agent-tasks-test--make-repo tmp "proj"))
+           (wt (agent-tasks--create-worktree repo "fix-auth" "main"))
+           (plain (file-name-as-directory (expand-file-name "notes" tmp))))
+      (make-directory plain)
+      ;; Linked worktree <repo>-<suffix> suggests <suffix>.
+      (let ((chat (agent-tasks--pilish-start wt)))
+        (should (equal (agent-tasks--suggest-name chat) "fix-auth"))
+        ;; A non-Default layout name wins when free.
+        (persp-add-buffer (list chat) (persp-add-new "custom-layout") nil nil)
+        (should (equal (agent-tasks--suggest-name chat) "custom-layout")))
+      ;; Main checkout on main suggests <repo>; on a feature branch <repo>-<branch>.
+      (let ((chat (agent-tasks--pilish-start repo)))
+        (should (equal (agent-tasks--suggest-name chat) "proj"))
+        (agent-tasks-test--git repo "checkout" "-q" "-b" "feat/search")
+        (should (equal (agent-tasks--suggest-name chat) "proj-feat-search")))
+      ;; Non-git directory suggests directory basename.
+      (let ((chat (agent-tasks--pilish-start plain)))
+        (should (equal (agent-tasks--suggest-name chat) "notes"))))))
+
+(ert-deftest agent-tasks-track-worktree-main-checkout-and-plain-dir ()
+  (agent-tasks-test--with-status-env tmp
+    (let* ((repo (agent-tasks-test--make-repo tmp "proj"))
+           (wt (agent-tasks--create-worktree repo "wt-task" "main"))
+           (plain (file-name-as-directory (expand-file-name "notes" tmp)))
+           (sfile (expand-file-name "sess.jsonl" tmp))
+           (wt-chat (agent-tasks--pilish-start wt))
+           (main-chat (agent-tasks--pilish-start repo))
+           (_ (make-directory plain))
+           (plain-chat (agent-tasks--pilish-start plain)))
+      (with-temp-file sfile (insert "{}\n"))
+      (push (cons wt-chat sfile) agent-tasks-test--session-files)
+      ;; Track linked worktree via interactive command in *agent-tasks*.
+      (with-temp-buffer
+        (agent-tasks-list-mode)
+        (agent-tasks--print)
+        (goto-char (point-min))
+        (cl-loop until (or (eobp) (eq (tabulated-list-get-id) wt-chat))
+                 do (forward-line 1))
+        (cl-letf (((symbol-function 'read-string)
+                   (lambda (_prompt &optional _initial _hist default) default)))
+          (call-interactively #'agent-tasks-track)))
+      (let ((task (gethash "wt-task" agent-tasks--tasks)))
+        (should task)
+        (should (eq (agent-tasks-task-chat-buffer task) wt-chat))
+        (should (equal (agent-tasks-task-repo task) repo))
+        (should (equal (agent-tasks-task-worktree task) wt))
+        (should (equal (agent-tasks-task-branch task) "wt-task"))
+        (should (equal (agent-tasks-task-base task) "main"))
+        (should (equal (agent-tasks-task-session-file task) sfile))
+        (should (persp-with-name-exists-p "wt-task"))
+        (should (agent-tasks--linked-worktree-p task)))
+      ;; Track main checkout and non-git dir in-place; closing them never deletes dirs.
+      (agent-tasks-track-session main-chat "proj-main")
+      (agent-tasks-track-session plain-chat "notes")
+      (let ((main-task (gethash "proj-main" agent-tasks--tasks))
+            (plain-task (gethash "notes" agent-tasks--tasks)))
+        (should-not (agent-tasks--linked-worktree-p main-task))
+        (should-not (agent-tasks--linked-worktree-p plain-task))
+        (should (equal (agent-tasks-test--row (agent-tasks--entries) "notes")
+                       '("notes" "idle" "" "<1m")))
+        ;; Even if remove-worktree is passed as t, non-linked-worktrees are kept.
+        (cl-letf (((symbol-function 'agent-tasks--pilish-kill) #'kill-buffer))
+          (agent-tasks--close main-task t)
+          (agent-tasks--close plain-task t))
+        (should (file-directory-p repo))
+        (should (agent-tasks--branch-p repo "main"))
+        (should (file-directory-p plain))))))
 
 (ert-deftest agent-tasks-resume-in-background ()
   (agent-tasks-test--with-status-env tmp
@@ -898,21 +1010,6 @@ PLIST overrides task slots; pass :chat-buffer nil for no session."
         (delete-file file)
         (agent-tasks--resume task)
         (should (equal (car calls) (list 'start tmp model)))))))
-
-(ert-deftest agent-tasks-model-dashboard-column ()
-  (agent-tasks-test--with-status-env tmp
-    (agent-tasks-test--register "pinned" tmp :repo tmp
-                                :model "claude-bridge/claude-opus-5-5:high")
-    (agent-tasks-test--register "default" tmp :repo tmp)
-    (let ((chat (agent-tasks--pilish-start tmp)))
-      (should (equal (nth 4 (agent-tasks-test--row (agent-tasks--entries) "pinned"))
-                     "claude-bridge/claude-opus-5-5:high"))
-      (should (equal (nth 4 (agent-tasks-test--row (agent-tasks--entries) "default"))
-                     "default"))
-      (should (equal (nth 4 (agent-tasks-test--row (agent-tasks--entries) chat)) "")))
-    (with-temp-buffer
-      (agent-tasks-list-mode)
-      (should (equal (car (aref tabulated-list-format 4)) "Model")))))
 
 (ert-deftest agent-tasks-model-completion-settings ()
   (agent-tasks-test--with-sandbox tmp

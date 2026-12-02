@@ -24,7 +24,7 @@
 A task spawned from Emacs or an untracked session has depth 1."
   :type 'natnum)
 
-(defcustom agent-tasks-max-live 8
+(defcustom agent-tasks-max-live 64
   "Maximum number of tasks with a live session."
   :type 'natnum)
 
@@ -367,14 +367,14 @@ Return its directory."
 (cl-defstruct (agent-tasks-task (:constructor agent-tasks-task-create)
                                 (:copier nil))
   "A spawned agent task."
-  name repo worktree branch base parent depth created prompt session-file
-  last-status model
+  name repo worktree branch base parent depth created status-changed prompt
+  session-file last-status model
   ;; Runtime only, not persisted:
   chat-buffer done shown busy-seen)
 
 (defconst agent-tasks--persisted-slots
-  '(name repo worktree branch base parent depth created prompt session-file
-    last-status model)
+  '(name repo worktree branch base parent depth created status-changed prompt
+    session-file last-status model)
   "Task slots written to `agent-tasks-file'.")
 
 (defun agent-tasks--task-to-plist (task)
@@ -495,11 +495,12 @@ with :<thinking>); nil uses pi's default.  Return a plist describing the task."
     (let ((worktree (agent-tasks--create-worktree repo name (car base))))
       (condition-case err
           (let* ((chat (agent-tasks--pilish-start worktree model))
+                 (now (agent-tasks--timestamp))
                  (task (agent-tasks-task-create
                         :name name :repo repo :worktree worktree :branch name
                         :base (car base) :parent (car parent) :depth depth
-                        :created (agent-tasks--timestamp) :prompt prompt :model model
-                        :last-status 'working :chat-buffer chat)))
+                        :created now :status-changed now :prompt prompt
+                        :model model :last-status 'working :chat-buffer chat)))
             (agent-tasks--layout-create
              name (list chat (agent-tasks--pilish-input chat)))
             (puthash name task agent-tasks--tasks)
@@ -589,12 +590,15 @@ One of working, idle, done, exited, dormant, interrupted or missing."
                      (or (eq (agent-tasks-task-last-status task) 'working)
                          (agent-tasks-task-busy-seen task))
                      (not (equal current (agent-tasks-task-name task))))
-            (setf (agent-tasks-task-done task) t)
+            (setf (agent-tasks-task-done task) t
+                  (agent-tasks-task-status-changed task) (agent-tasks--timestamp)
+                  changed t)
             (funcall agent-tasks-notify-function task))
           (unless (eq status 'working)
             (setf (agent-tasks-task-busy-seen task) nil))
           (unless (eq status (agent-tasks-task-last-status task))
             (setf (agent-tasks-task-last-status task) status
+                  (agent-tasks-task-status-changed task) (agent-tasks--timestamp)
                   changed t))
           (when (and file (not (equal file (agent-tasks-task-session-file task))))
             (setf (agent-tasks-task-session-file task) file
@@ -706,16 +710,28 @@ Paths are relative to the worktree, as git status prints them."
            thereis (not (cl-some (lambda (re) (string-match-p re path))
                                  agent-tasks-ignored-changes))))
 
+(defun agent-tasks--linked-worktree-p (task)
+  "Return non-nil when TASK runs in a linked git worktree."
+  (let ((repo (agent-tasks-task-repo task))
+        (dir (agent-tasks-task-worktree task)))
+    (and repo dir
+         (file-directory-p dir)
+         (not (agent-tasks--main-checkout-dir-p dir))
+         (not (equal (file-name-as-directory (file-truename dir))
+                     (file-name-as-directory (file-truename repo)))))))
+
 (defun agent-tasks--worktree-state (task)
   "Return (:dirty BOOL :unmerged BOOL) for TASK's worktree and branch."
-  (let ((dir (agent-tasks-task-worktree task))
-        (branch (agent-tasks-task-branch task)))
-    (list :dirty (and (file-directory-p dir) (agent-tasks--dirty-p dir))
-          :unmerged (and (agent-tasks--branch-p (agent-tasks-task-repo task) branch)
+  (let ((repo (agent-tasks-task-repo task))
+        (dir (agent-tasks-task-worktree task))
+        (branch (agent-tasks-task-branch task))
+        (base (agent-tasks-task-base task)))
+    (list :dirty (and repo (file-directory-p dir) (agent-tasks--dirty-p dir))
+          :unmerged (and repo branch base
+                         (agent-tasks--branch-p repo branch)
                          (not (agent-tasks--git-p
-                               (agent-tasks-task-repo task) "merge-base"
-                               "--is-ancestor" branch
-                               (agent-tasks-task-base task)))))))
+                               repo "merge-base"
+                               "--is-ancestor" branch base))))))
 
 (defun agent-tasks--close (task remove-worktree)
   "Close TASK: kill its layout and session and forget it.
@@ -723,16 +739,17 @@ When REMOVE-WORKTREE is non-nil also remove the worktree and delete
 the branch, discarding uncommitted and unmerged work."
   (let ((repo (agent-tasks-task-repo task))
         (dir (agent-tasks-task-worktree task))
-        (branch (agent-tasks-task-branch task)))
+        (branch (agent-tasks-task-branch task))
+        (removable (agent-tasks--linked-worktree-p task)))
     (agent-tasks--layout-kill (agent-tasks-task-name task))
     (when (agent-tasks--live-p task)
       (agent-tasks--pilish-kill (agent-tasks-task-chat-buffer task)))
-    (when remove-worktree
+    (when (and remove-worktree removable)
       (when (file-directory-p dir)
         (agent-tasks--git-ok repo "worktree" "remove" "--force"
                              (directory-file-name dir)))
       (agent-tasks--git-ok repo "worktree" "prune")
-      (when (agent-tasks--branch-p repo branch)
+      (when (and branch (agent-tasks--branch-p repo branch))
         (agent-tasks--git-ok repo "branch" "-D" branch)))
     (remhash (agent-tasks-task-name task) agent-tasks--tasks)
     (agent-tasks--persist)))
@@ -750,7 +767,8 @@ Resume its session file when it exists, else start a fresh session."
     (setf (agent-tasks-task-chat-buffer task) chat
           (agent-tasks-task-shown task) nil
           (agent-tasks-task-done task) nil
-          (agent-tasks-task-busy-seen task) nil)
+          (agent-tasks-task-busy-seen task) nil
+          (agent-tasks-task-status-changed task) (agent-tasks--timestamp))
     (if (agent-tasks--layout-exists-p name)
         (persp-add-buffer buffers (persp-get-by-name name) nil nil)
       (agent-tasks--layout-create name buffers))
@@ -795,6 +813,32 @@ For a linked worktree this is the name of its main checkout."
       (agent-tasks--project-name (agent-tasks--main-checkout dir))
     (error "")))
 
+(defun agent-tasks--status-rank (status)
+  "Return the sort rank for STATUS (`done' first, then `working', then others)."
+  (pcase status
+    ('done 0)
+    ('working 1)
+    (_ 2)))
+
+(defun agent-tasks--task-status-time (task)
+  "Return the timestamp of TASK's last status change, or its creation time."
+  (or (agent-tasks-task-status-changed task)
+      (agent-tasks-task-created task)))
+
+(defun agent-tasks--dashboard-tasks ()
+  "Return registered tasks sorted by status (`done', `working'), then recency."
+  (sort (hash-table-values agent-tasks--tasks)
+        (lambda (a b)
+          (let ((ra (agent-tasks--status-rank (agent-tasks--status a)))
+                (rb (agent-tasks--status-rank (agent-tasks--status b))))
+            (if (/= ra rb)
+                (< ra rb)
+              (let ((ta (or (agent-tasks--task-status-time a) ""))
+                    (tb (or (agent-tasks--task-status-time b) "")))
+                (if (equal ta tb)
+                    (string< (agent-tasks-task-name a) (agent-tasks-task-name b))
+                  (string> ta tb))))))))
+
 (defun agent-tasks--entries ()
   "Return `tabulated-list-entries' for the dashboard."
   (append
@@ -803,13 +847,11 @@ For a linked worktree this is the name of its main checkout."
       (list (agent-tasks-task-name task)
             (vector (agent-tasks-task-name task)
                     (agent-tasks--status-label (agent-tasks--status task))
-                    (agent-tasks--project-name (agent-tasks-task-repo task))
-                    ;; The task's branch is its name; show where it started.
-                    (format "from %s" (agent-tasks-task-base task))
-                    (or (agent-tasks-task-model task) "default")
-                    (agent-tasks--age (agent-tasks-task-created task))
-                    (or (agent-tasks-task-parent task) ""))))
-    (agent-tasks--task-list))
+                    (if-let* ((repo (agent-tasks-task-repo task)))
+                        (agent-tasks--project-name repo)
+                      "")
+                    (agent-tasks--age (agent-tasks--task-status-time task)))))
+    (agent-tasks--dashboard-tasks))
    (cl-loop for chat in (agent-tasks--pilish-chat-buffers)
             unless (agent-tasks--task-for-chat chat)
             collect
@@ -819,13 +861,10 @@ For a linked worktree this is the name of its main checkout."
                             (agent-tasks--status-label
                              (agent-tasks--session-status chat))
                             (agent-tasks--repo-name dir)
-                            (agent-tasks--current-branch dir)
-                            ""
-                            ""
                             ""))))))
 
 (defconst agent-tasks--columns
-  '(("Task" t) ("Status" t) ("Repo" t) ("Branch" t) ("Model" t) ("Age" nil) ("Parent" t))
+  '(("Task" t) ("Status" t) ("Repo" t) ("Age" nil))
   "Dashboard columns as (NAME SORTABLE).")
 
 (defun agent-tasks--column-widths (entries available)
@@ -867,27 +906,31 @@ shrinks, but never below the width of its header."
 (defvar-keymap agent-tasks-list-mode-map
   :doc "Keymap for `agent-tasks-list-mode'."
   "RET" #'agent-tasks-visit
+  "t" #'agent-tasks-track
   "R" #'agent-tasks-resume-all
   "m" #'agent-tasks-magit
   "+" #'agent-tasks-new
   "^" #'agent-tasks-goto-parent
   "d" #'agent-tasks-close
+  "D" #'agent-tasks-close
   "k" #'agent-tasks-close)
 
 (declare-function evil-set-initial-state "evil-core" (mode state))
 (declare-function evil-define-key* "evil-core" (state keymap key def &rest bindings))
 
 (defun agent-tasks--setup-evil ()
-  "Make the dashboard keys win over evil's motion state.
-j and k stay Vim navigation, so close is on d."
+  "Make the dashboard keys win over evil's motion and normal states.
+j and k stay Vim navigation, so close is on d and D."
   (evil-set-initial-state 'agent-tasks-list-mode 'motion)
-  (evil-define-key* 'motion agent-tasks-list-mode-map
+  (evil-define-key* '(motion normal) agent-tasks-list-mode-map
     (kbd "RET") #'agent-tasks-visit
+    "t" #'agent-tasks-track
     "R" #'agent-tasks-resume-all
     "m" #'agent-tasks-magit
     "+" #'agent-tasks-new
     "^" #'agent-tasks-goto-parent
     "d" #'agent-tasks-close
+    "D" #'agent-tasks-close
     "gr" #'revert-buffer
     "q" #'quit-window))
 
@@ -1041,6 +1084,94 @@ and ask for BASE only with a prefix argument."
              (plist-get result :base)
              (if (eq (plist-get result :baseFellBack) t) " (fallback)" ""))))
 
+(defun agent-tasks--sanitize-name (raw)
+  "Sanitize RAW into a valid task name, or return nil."
+  (when (and (stringp raw) (not (string-empty-p raw)))
+    (let* ((s (replace-regexp-in-string "[^A-Za-z0-9_-]+" "-" raw))
+           (s (replace-regexp-in-string "\\`[-_]+\\|[-_]+\\'" "" s)))
+      (and (string-match-p agent-tasks--name-regexp s) s))))
+
+(defun agent-tasks--suggest-name (chat)
+  "Return a default task name for untracked session buffer CHAT."
+  (let* ((dir (file-name-as-directory
+               (expand-file-name (buffer-local-value 'default-directory chat))))
+         (layout (agent-tasks--layout-of-buffer chat))
+         (repo (ignore-errors (agent-tasks--main-checkout dir)))
+         (repo-name (and repo (agent-tasks--project-name repo)))
+         (dir-name (agent-tasks--project-name dir))
+         (branch (and repo (agent-tasks--current-branch dir)))
+         (base (and repo (ignore-errors (car (agent-tasks--resolve-base repo nil))))))
+    (or (and layout
+             (not (equal layout persp-nil-name))
+             (not (gethash layout agent-tasks--tasks))
+             (agent-tasks--sanitize-name layout))
+        (and repo-name
+             (string-prefix-p (concat repo-name "-") dir-name)
+             (agent-tasks--sanitize-name
+              (string-remove-prefix (concat repo-name "-") dir-name)))
+        (and repo-name branch (not (string-empty-p branch))
+             (not (member branch (delq nil (list "main" "master" base))))
+             (agent-tasks--sanitize-name (concat repo-name "-" branch)))
+        (and repo-name (agent-tasks--sanitize-name repo-name))
+        (and (equal (file-truename dir) (file-truename (expand-file-name "~")))
+             "home")
+        (agent-tasks--sanitize-name dir-name)
+        "task")))
+
+(defun agent-tasks-track-session (chat name)
+  "Register untracked pilish session CHAT in-place as task NAME."
+  (unless (buffer-live-p chat)
+    (error "Session buffer %S is not live" chat))
+  (when-let* ((existing (agent-tasks--task-for-chat chat)))
+    (error "Session is already tracked as %s" (agent-tasks-task-name existing)))
+  (unless (and (stringp name) (string-match-p agent-tasks--name-regexp name))
+    (error "Invalid task name %S; use letters, digits, - and _" name))
+  (when (gethash name agent-tasks--tasks)
+    (error "Task %s already exists" name))
+  (let* ((dir (file-name-as-directory
+               (expand-file-name (buffer-local-value 'default-directory chat))))
+         (repo (ignore-errors (agent-tasks--main-checkout dir)))
+         (branch (when repo
+                   (let ((b (agent-tasks--current-branch dir)))
+                     (unless (string-empty-p b) b))))
+         (base (when repo
+                 (ignore-errors (car (agent-tasks--resolve-base repo nil)))))
+         (sfile (agent-tasks--pilish-session-file chat))
+         (created (if (and sfile (file-exists-p sfile))
+                      (format-time-string
+                       "%FT%T"
+                       (file-attribute-modification-time (file-attributes sfile)))
+                    (agent-tasks--timestamp)))
+         (buffers (delq nil (list chat (agent-tasks--pilish-input chat))))
+         (task (agent-tasks-task-create
+                :name name :repo repo :worktree dir :branch branch :base base
+                :depth 1 :created created :status-changed created
+                :session-file sfile
+                :last-status (agent-tasks--session-status chat)
+                :chat-buffer chat
+                :shown (equal (agent-tasks--current-layout) name))))
+    (if (agent-tasks--layout-exists-p name)
+        (persp-add-buffer buffers (persp-get-by-name name) nil nil)
+      (agent-tasks--layout-create name buffers))
+    (puthash name task agent-tasks--tasks)
+    (agent-tasks--persist)
+    (setq agent-tasks--mode-line (agent-tasks--mode-line-string))
+    (force-mode-line-update t)
+    (agent-tasks--refresh-dashboard)
+    task))
+
+(defun agent-tasks-track ()
+  "Track the untracked pilish session on the current dashboard line."
+  (interactive)
+  (let ((id (agent-tasks--id-at-point)))
+    (when (stringp id)
+      (user-error "Task %s is already tracked" id))
+    (let* ((default (agent-tasks--suggest-name id))
+           (name (read-string (format "Track as task (default %s): " default)
+                              nil nil default)))
+      (agent-tasks-track-session id name)
+      (message "agent-tasks: tracking %s" name))))
+
 (defun agent-tasks-close ()
   "Close the task on this line, optionally removing its worktree.
 For an untracked session, kill the session."
@@ -1050,7 +1181,8 @@ For an untracked session, kill the session."
         (when (y-or-n-p (format "Kill pilish session %s? " (buffer-name id)))
           (agent-tasks--pilish-kill id))
       (let* ((task (gethash id agent-tasks--tasks))
-             (state (agent-tasks--worktree-state task))
+             (removable (agent-tasks--linked-worktree-p task))
+             (state (and removable (agent-tasks--worktree-state task)))
              (dir (abbreviate-file-name (agent-tasks-task-worktree task)))
              (warnings (delq nil (list (and (plist-get state :dirty)
                                             "has uncommitted changes")
@@ -1060,7 +1192,7 @@ For an untracked session, kill the session."
         (when (y-or-n-p (format "Close task %s? " id))
           (agent-tasks--close
            task
-           (and (file-directory-p dir)
+           (and removable
                 (if warnings
                     (yes-or-no-p
                      (format "%s %s.  Remove worktree and delete branch %s anyway? "

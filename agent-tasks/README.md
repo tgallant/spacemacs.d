@@ -11,9 +11,9 @@ Emacs or from pi's `spawn_task` tool, and manage them from a dashboard.
 
 ## Use
 
-- `SPC o a` — dashboard: `RET` switch/resume, `R` resume all, `m` magit,
-  `+` new task, `^` parent, `d` close, `gr` refresh, `q` quit.  Without evil,
-  `k` also closes and `g` refreshes.
+- `SPC o a` — dashboard: `RET` switch/resume, `t` track untracked session,
+  `R` resume all, `m` magit, `+` new task, `^` parent, `d` close, `gr` refresh,
+  `q` quit.  Without evil, `k` also closes and `g` refreshes.
 - `SPC o n` — new task; complete a model from pi's `enabledModels` (empty
   uses pi's default). Settings come from `~/.pi/agent/settings.json`, or
   `$PI_CODING_AGENT_DIR/settings.json` when set. You can also enter another
@@ -30,7 +30,6 @@ Lisp callers can pass `:model` to `agent-tasks-spawn`, for example:
                    :model "claude-bridge/claude-opus-5-5:high")
 ```
 
-The dashboard's Model column shows the requested pattern, or `default`.
 The selection is persisted with the task and reapplied when it is resumed,
 including when a missing session file requires starting fresh. Pinned
 resumes use pi's `--session` and `--model` together, so the task's model wins
